@@ -1,0 +1,53 @@
+# tasks.md → tasks.yaml 自動変換フック
+#
+# tasks.mdが保存されると、自動的に構造化されたtasks.yamlを生成します。
+# これにより、オーケストレーターがタスク情報を正確にパースできます。
+
+name: "Sync tasks.yaml"
+description: "tasks.mdが変更されたらtasks.yamlを自動生成"
+
+trigger:
+  type: "file:save"
+  pattern: "**/.kiro/specs/*/tasks.md"
+
+action:
+  type: "agent_prompt"
+  prompt: |
+    保存されたtasks.mdを構造化されたtasks.yamlに変換してください。
+
+    ## 変換ルール
+
+    1. 各タスクを以下のYAML形式に変換:
+    ```yaml
+    tasks:
+      - id: "<タスク番号>"
+        title: "<タスクタイトル>"
+        status: "pending"  # チェックボックスが[x]ならdone、[ ]ならpending
+        platform: "nodejs"  # nodejs または swift
+        details:
+          - "<サブタスク1>"
+          - "<サブタスク2>"
+        requirements:
+          - "<要件ID>"
+        depends_on: []  # 依存関係が明示されていれば記載
+    ```
+
+    2. ステータスの判定:
+       - `- [x]` で始まるタスク → status: "done"
+       - `- [ ]` で始まるタスク → status: "pending"
+
+    3. プラットフォームの判定:
+       - Swift, SwiftUI, iOS, Xcode関連のキーワードがあれば → platform: "swift"
+       - それ以外 → platform: "nodejs"
+       - 明示的に記載があればそれに従う
+
+    4. 要件の抽出:
+       - `_要件: X.X, Y.Y_` のような記述があれば requirements に追加
+
+    5. 依存関係:
+       - タスクの説明に「タスクNの完了後」などの記述があれば depends_on に追加
+       - 明示されていなければ空配列
+
+    ## 出力
+
+    変換後のYAMLを、tasks.mdと同じディレクトリに `tasks.yaml` として保存してください。

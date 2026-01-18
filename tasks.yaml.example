@@ -1,0 +1,91 @@
+# tasks.yaml サンプル
+#
+# このファイルはAgent Hookによってtasks.mdから自動生成されます。
+# 手動で作成・編集することも可能です。
+#
+# スキーマ:
+#   - id: 必須。タスクの一意な識別子
+#   - title: 必須。タスクのタイトル
+#   - status: pending / running / done / failed
+#   - platform: nodejs / swift（省略時はnodejs）
+#             - nodejs: コンテナで実行
+#             - swift: ローカルで実行（Xcode必要）
+#   - details: タスクの詳細（サブタスク）
+#   - requirements: 関連する要件ID
+#   - depends_on: 依存タスクのID（これらがdoneになるまで実行されない）
+
+tasks:
+  # Node.jsタスク（コンテナで並列実行可能）
+  - id: "8"
+    title: "決済時の在庫連動実装"
+    status: "pending"
+    platform: "nodejs"
+    details:
+      - "決済成功時の在庫減少処理"
+      - "トランザクション管理（決済と在庫更新の整合性）"
+      - "在庫更新失敗時のロールバック処理"
+    requirements:
+      - "4.1"
+      - "4.4"
+    depends_on: []
+
+  # Node.jsタスク（コンテナで並列実行可能）
+  - id: "9"
+    title: "管理者機能API実装"
+    status: "pending"
+    platform: "nodejs"
+    details:
+      - "管理者パスワード検証エンドポイント（POST /api/admin/verify-password）"
+      - "アクセスログ記録エンドポイント（POST /api/access-logs）"
+      - "アクセスログ取得エンドポイント（GET /api/access-logs）"
+    requirements:
+      - "9.1"
+      - "9.2"
+      - "9.3"
+      - "9.10"
+    depends_on: []
+
+  # Swiftタスク（ローカルで実行）
+  - id: "10"
+    title: "SwiftUIコンポーネント実装"
+    status: "pending"
+    platform: "swift"
+    details:
+      - "商品一覧画面のUI実装"
+      - "カート画面のUI実装"
+      - "決済確認画面のUI実装"
+    requirements:
+      - "6.1"
+      - "6.2"
+    depends_on:
+      - "8"
+
+  # 依存があるNode.jsタスク（タスク8, 9が完了後に実行）
+  - id: "11"
+    title: "エラーハンドリングとロギング"
+    status: "pending"
+    platform: "nodejs"
+    details:
+      - "エラーハンドリングミドルウェアの実装"
+      - "CloudWatch Logsの統合"
+      - "エラーメッセージのローカライズ"
+      - "自動リトライ機構の実装"
+    requirements:
+      - "5.1"
+      - "5.2"
+    depends_on:
+      - "8"
+      - "9"
+
+  # 完了済みのタスク
+  - id: "7"
+    title: "基本的なAPI構造の実装"
+    status: "done"
+    platform: "nodejs"
+    details:
+      - "Express.jsのセットアップ"
+      - "ルーティング構造の実装"
+      - "ミドルウェアの基本設定"
+    requirements:
+      - "1.1"
+    depends_on: []

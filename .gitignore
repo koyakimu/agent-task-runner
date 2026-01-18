@@ -1,0 +1,23 @@
+# シークレット
+.env.secrets
+*.secrets
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# 出力ファイル
+sprint-review.md
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
