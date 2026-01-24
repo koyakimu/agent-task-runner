@@ -4,26 +4,23 @@ Kiro IDEで作成した仕様・タスクを元に、Claude Codeで並行開発�
 
 ## 概要
 
-**ハイブリッド構成：**
+**ローカル実行方式：**
 - **Kiro IDE（ローカル）** → 仕様・タスク作成、デイリースクラム
-- **Claude Code（コンテナ）** → Node.jsタスクの並行実行
-- **Claude Code（ローカル）** → Swiftタスクの実行（Xcode必要）
+- **Claude Code（ローカル）** → git worktreeを使用した並行実行
 
 ```
 [Kiro IDEで仕様・タスク作成]
         ↓
 [Agent Hookでtasks.md → tasks.yaml自動変換]
         ↓
-[リモートリポジトリにpush]
-        ↓
 [オーケストレーターでスプリント実行]
-    ┌───────────────┬───────────────┐
-    ↓               ↓               ↓
-[Container A]   [Container B]   [Local]
- Node.js #1      Node.js #2      Swift #1
- (Claude Code)   (Claude Code)   (Claude Code)
-    ↓               ↓               ↓
-[それぞれfeatureブランチでpush]
+    ┌───────────────┬───────────────┬───────────────┐
+    ↓               ↓               ↓               ↓
+[Worktree A]    [Worktree B]    [Worktree C]    [Local]
+ task-1          task-2          task-3          Swift
+ (Claude Code)   (Claude Code)   (Claude Code)   (手動)
+    ↓               ↓               ↓               ↓
+[それぞれfeatureブランチでcommit/push]
         ↓
 [デイリースクラム（Kiro IDE + 人間）]
   - PRレビュー
@@ -37,14 +34,13 @@ Kiro IDEで作成した仕様・タスクを元に、Claude Codeで並行開発�
 
 | 項目 | 決定内容 |
 |------|----------|
-| コンテナの状態管理 | 毎回クリーンclone（再現性重視） |
+| 実行環境 | ローカル（git worktree使用） |
 | タスクの粒度 | Task単位（Kiro IDEのtasks.mdと対応） |
-| 仕様の参照方式 | 環境変数で引数として渡す |
+| 仕様の参照方式 | プロンプトとして直接渡す |
 | タスクのパース | Agent Hookでtasks.md → tasks.yaml自動変換 |
 | オーケストレーター | Python asyncioで並列管理 |
 | コンフリクト検知 | スプリント完了時のdiffチェック |
-| Node.jsタスク | コンテナで実行（Claude Code） |
-| Swiftタスク | ローカルで実行（Claude Code + Xcode） |
+| Swiftタスク | ローカルで手動実行（Claude Code + Xcode） |
 
 ## ディレクトリ構成
 
@@ -53,14 +49,7 @@ agent-task-runner/
 ├── README.md
 ├── pyproject.toml           # パッケージ設定
 ├── LICENSE
-├── src/
-│   └── agent_task_runner/
-│       ├── __init__.py
-│       ├── cli.py           # CLIエントリポイント
-│       └── orchestrator.py  # オーケストレーター本体
-├── docker/
-│   ├── Dockerfile           # Claude Code用イメージ（Node.js + Swift）
-│   └── entrypoint.sh        # エントリポイント
+├── orchestrator.py          # オーケストレーター本体
 ├── examples/
 │   ├── tasks.yaml.example   # タスク定義のサンプル
 │   └── .env.example         # シークレット設定のサンプル
@@ -70,6 +59,12 @@ agent-task-runner/
 ```
 
 ## セットアップ
+
+### 前提条件
+
+- Python 3.11以上
+- Git 2.5以上（git worktree機能）
+- Claude Code CLI（`claude`コマンド）がインストール済み
 
 ### 1. インストール
 
@@ -93,6 +88,8 @@ cp path/to/agent-task-runner/examples/.env.example .env.secrets
 ```bash
 # 必須
 ANTHROPIC_API_KEY=sk-ant-...
+
+# プッシュ時のみ必須
 GITHUB_TOKEN=ghp_...
 
 # 任意（MCP用）
@@ -109,46 +106,67 @@ mkdir -p .kiro/hooks
 cp path/to/agent-task-runner/.kiro/hooks/sync-tasks-yaml.kiro.hook .kiro/hooks/
 ```
 
-### 4. Dockerイメージのビルド
-
-```bash
-# agent-task-runnerのリポジトリで
-docker build -f docker/Dockerfile -t agent-claude-code .
-```
-
 ## 使い方
 
-### スプリントの実行（Node.jsタスク）
+### 基本的な使用方法
 
 ```bash
-# インストール済みの場合
 agent-task-runner \
-  --repo https://github.com/your/project.git \
+  --repo /path/to/my-project \
   --branch main \
-  --tasks path/to/tasks.yaml \
+  --tasks tasks.yaml \
   --env-file .env.secrets
+```
 
-# uvxで毎回最新版を実行（自動更新）
-uvx --from git+https://github.com/koyakimu/agent-task-runner agent-task-runner \
-  --repo https://github.com/your/project.git \
+### プッシュなし（ローカルテスト用）
+
+```bash
+agent-task-runner \
+  --repo /path/to/my-project \
   --branch main \
-  --tasks path/to/tasks.yaml \
-  --env-file .env.secrets
+  --tasks tasks.yaml \
+  --env-file .env.secrets \
+  --no-push
+```
+
+### Worktreeを保持（デバッグ用）
+
+```bash
+agent-task-runner \
+  --repo /path/to/my-project \
+  --branch main \
+  --tasks tasks.yaml \
+  --env-file .env.secrets \
+  --no-cleanup
+```
+
+### カスタムWorktreeディレクトリを指定
+
+```bash
+agent-task-runner \
+  --repo /path/to/my-project \
+  --branch main \
+  --tasks tasks.yaml \
+  --env-file .env.secrets \
+  --worktree-dir /tmp/worktrees
 ```
 
 **オプション:**
 
 | オプション | 説明 | デフォルト |
 |-----------|------|-----------|
-| `--repo` | リポジトリURL（必須） | - |
+| `--repo` | ローカルリポジトリのパス（必須） | - |
 | `--branch` | ベースブランチ | `main` |
 | `--tasks` | tasks.yamlのパス | `tasks.yaml` |
 | `--env-file` | シークレット設定ファイル | `.env.secrets` |
-| `--image` | Dockerイメージ名 | `agent-claude-code` |
+| `--worktree-dir` | Worktree作成先ディレクトリ | `<repo>/.worktrees` |
+| `--no-push` | プッシュをスキップ | - |
+| `--no-cleanup` | Worktreeを削除しない | - |
+| `--output` | レビュープロンプトの出力先 | `sprint-review.md` |
 
-### Swiftタスクの実行（ローカル）
+### Swiftタスクの実行（ローカル手動）
 
-Swiftタスクはコンテナで実行できないため、オーケストレーターはスキップします。
+Swiftタスクはオーケストレーターではスキップされます。
 ローカルでClaude Codeを使って手動実行してください：
 
 ```bash
@@ -197,13 +215,12 @@ DAILY SCRUM PROMPT
 │  1. [計画] Kiro IDE + 人間                              │
 │     └─ tasks.md を更新                                  │
 │     └─ Agent Hook が tasks.yaml を自動生成              │
-│     └─ git push                                         │
 │                                                         │
-│  2. [実行] agent-task-runner (または uvx ...)          │
+│  2. [実行] agent-task-runner                            │
 │     └─ 依存関係を解決                                   │
-│     └─ Node.jsタスクを並列実行（コンテナ）              │
-│     └─ Swiftタスクはスキップ（ローカル実行を促す）      │
-│     └─ 各タスクがfeatureブランチにpush                  │
+│     └─ 各タスクをgit worktreeで並列実行                 │
+│     └─ 各worktreeでClaude Codeを実行                    │
+│     └─ 変更をコミット・プッシュ                         │
 │                                                         │
 │  3. [ローカル] Swiftタスク実行                          │
 │     └─ Claude Code（ローカル）で手動実行                │
@@ -247,7 +264,7 @@ tasks:
 | シークレット | 用途 | 必須 |
 |-------------|------|------|
 | `ANTHROPIC_API_KEY` | Claude Code認証 | ✅ |
-| `GITHUB_TOKEN` | Git clone/push | ✅ |
+| `GITHUB_TOKEN` | Git push（--no-pushなら不要） | プッシュ時のみ |
 | `BRAVE_API_KEY` | Web検索MCP | |
 | `CONTEXT7_API_KEY` | Context7 MCP | |
 
@@ -259,16 +276,23 @@ tasks:
 - `depends_on` のタスクが全て `done` になっているか確認
 - `platform` が `swift` になっていないか確認（Swiftはスキップされる）
 
-### コンテナが失敗する
+### Claude Codeが失敗する
 
 - `sprint-review.md` のエラーメッセージを確認
-- `.env.secrets` のAPIキーが正しいか確認
-- コンテナログを確認: `docker logs <container_id>`
+- `ANTHROPIC_API_KEY` が正しいか確認
+- `claude` コマンドがPATHに通っているか確認
 
 ### Git pushが失敗する
 
 - `GITHUB_TOKEN` が正しいか確認
 - トークンに `repo` スコープがあるか確認
+- `--no-push` オプションでローカルテストを試す
+
+### Worktree作成が失敗する
+
+- 同名のブランチが既に存在していないか確認
+- 同じworktreeパスが既に使われていないか確認
+- `git worktree list` で状態を確認
 
 ### コンフリクトが多発する
 
@@ -281,4 +305,3 @@ tasks:
 - [ ] Web UI（ダッシュボード）
 - [ ] タスク自動リトライ
 - [ ] コンフリクト自動解消の提案
-- [ ] macOSセルフホストランナー対応（Swiftタスクのリモート実行）

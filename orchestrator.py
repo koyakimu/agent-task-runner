@@ -3,14 +3,14 @@
 Parallel Agent Development Orchestrator
 
 Claude Codeでタスクを並列実行するオーケストレーター。
-スプリント単位で実行し、完了後にデイリースクラム用のプロンプトを生成する。
+git worktreeを使用して独立したワーキングディレクトリで各タスクを実行し、
+スプリント単位で完了後にデイリースクラム用のプロンプトを生成する。
 
-Note: Swiftタスクはコンテナで実行できないため、スキップされます。
+Note: Swiftタスクはローカルで実行する必要があるため、スキップされます。
 """
 
 import asyncio
 import argparse
-import tempfile
 import os
 from dataclasses import dataclass
 from enum import Enum
@@ -55,7 +55,7 @@ def load_env_file(env_file: str) -> dict[str, str]:
     env_vars = {}
     if not Path(env_file).exists():
         return env_vars
-    
+
     with open(env_file) as f:
         for line in f:
             line = line.strip()
@@ -64,8 +64,89 @@ def load_env_file(env_file: str) -> dict[str, str]:
             if "=" in line:
                 key, value = line.split("=", 1)
                 env_vars[key.strip()] = value.strip()
-    
+
     return env_vars
+
+
+def _generate_prompt(task: Task) -> str:
+    """Claude Code用のプロンプトを生成"""
+    prompt_parts = [task.title]
+    if task.details:
+        prompt_parts.append("\n\n## 詳細")
+        for detail in task.details:
+            prompt_parts.append(f"- {detail}")
+    if task.requirements:
+        prompt_parts.append("\n\n## 関連要件")
+        prompt_parts.append(", ".join(task.requirements))
+    return "\n".join(prompt_parts)
+
+
+async def _commit_changes(worktree_path: Path, task: Task) -> bool:
+    """worktree内の変更をコミット。変更があればTrue、なければFalseを返す"""
+    # Check for changes
+    proc = await asyncio.create_subprocess_exec(
+        "git", "status", "--porcelain",
+        cwd=worktree_path,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    stdout, _ = await proc.communicate()
+
+    if not stdout.decode().strip():
+        return False  # No changes to commit
+
+    # Stage all changes
+    proc = await asyncio.create_subprocess_exec(
+        "git", "add", "-A",
+        cwd=worktree_path,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    await proc.wait()
+
+    # Commit
+    commit_message = f"[Task {task.id}] {task.title}"
+    proc = await asyncio.create_subprocess_exec(
+        "git", "commit", "-m", commit_message,
+        cwd=worktree_path,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    await proc.wait()
+
+    return proc.returncode == 0
+
+
+async def _push_branch(worktree_path: Path, branch: str, env_vars: dict) -> bool:
+    """ブランチをリモートにプッシュ。成功時True"""
+    # Set up git credentials if GITHUB_TOKEN is provided
+    env = os.environ.copy()
+    if "GITHUB_TOKEN" in env_vars:
+        env["GIT_ASKPASS"] = "echo"
+        env["GIT_USERNAME"] = "x-access-token"
+        env["GIT_PASSWORD"] = env_vars["GITHUB_TOKEN"]
+
+    proc = await asyncio.create_subprocess_exec(
+        "git", "push", "-u", "origin", branch,
+        cwd=worktree_path,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        env=env,
+    )
+    stdout, stderr = await proc.communicate()
+
+    return proc.returncode == 0
+
+
+async def _cleanup_worktree(repo_path: str, worktree_path: Path) -> None:
+    """worktreeを削除"""
+    proc = await asyncio.create_subprocess_exec(
+        "git", "worktree", "remove", "--force", str(worktree_path),
+        cwd=repo_path,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
+    await proc.wait()
 
 
 def load_tasks(yaml_path: str) -> dict[str, Task]:
@@ -128,125 +209,144 @@ def get_runnable_tasks(tasks: dict[str, Task]) -> tuple[list[Task], list[Task]]:
 
 async def run_task(
     task: Task,
-    repo_url: str,
+    repo_path: str,
     base_branch: str,
+    worktree_dir: str,
     env_vars: dict[str, str],
-    image: str,
+    push: bool = True,
+    cleanup: bool = True,
 ) -> TaskResult:
-    """1タスクをコンテナで実行"""
+    """1タスクをworktreeで実行"""
 
     task_branch = f"task-{task.id}"
-    task_content = f"{task.title}\n" + "\n".join(f"- {d}" for d in task.details)
+    worktree_path = Path(worktree_dir) / task_branch
 
     print(f"▶ Starting: [{task.id}] {task.title}")
 
-    # 環境変数の構築
-    env_args = []
-    for key, value in env_vars.items():
-        env_args.extend(["-e", f"{key}={value}"])
-    
-    # タスク固有の環境変数
-    env_args.extend([
-        "-e", f"REPO_URL={repo_url}",
-        "-e", f"BASE_BRANCH={base_branch}",
-        "-e", f"TASK_BRANCH={task_branch}",
-        "-e", f"TASK_ID={task.id}",
-        "-e", f"TASK_CONTENT={task_content}",
-    ])
-
-    # コンテナ実行
-    cmd = ["docker", "run", "--rm"] + env_args + [image]
-    
+    # 1. Create worktree with new branch
     proc = await asyncio.create_subprocess_exec(
-        *cmd,
+        "git", "worktree", "add", str(worktree_path), "-b", task_branch, base_branch,
+        cwd=repo_path,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
     )
-
     stdout, stderr = await proc.communicate()
 
-    if proc.returncode == 0:
+    if proc.returncode != 0:
+        error_msg = stderr.decode().strip()[-500:]
+        print(f"✗ Failed to create worktree: [{task.id}] {task.title}")
+        return TaskResult(
+            task_id=task.id,
+            success=False,
+            error=f"Failed to create worktree: {error_msg}",
+            branch=task_branch,
+        )
+
+    try:
+        # 2. Run claude -p in worktree
+        prompt = _generate_prompt(task)
+
+        # Set up environment for Claude
+        env = os.environ.copy()
+        for key, value in env_vars.items():
+            env[key] = value
+
+        proc = await asyncio.create_subprocess_exec(
+            "claude", "-p", prompt, "--dangerously-skip-permissions",
+            cwd=worktree_path,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        stdout, stderr = await proc.communicate()
+
+        if proc.returncode != 0:
+            error_msg = stderr.decode().strip()[-500:]
+            print(f"✗ Claude failed: [{task.id}] {task.title}")
+            return TaskResult(
+                task_id=task.id,
+                success=False,
+                error=f"Claude execution failed: {error_msg}",
+                branch=task_branch,
+            )
+
+        # 3. Commit changes
+        has_changes = await _commit_changes(worktree_path, task)
+        if not has_changes:
+            print(f"⚠ No changes: [{task.id}] {task.title}")
+            return TaskResult(
+                task_id=task.id,
+                success=True,
+                error="No changes were made",
+                branch=task_branch,
+            )
+
+        # 4. Push branch (optional)
+        if push:
+            push_success = await _push_branch(worktree_path, task_branch, env_vars)
+            if not push_success:
+                print(f"⚠ Push failed: [{task.id}] {task.title}")
+                return TaskResult(
+                    task_id=task.id,
+                    success=True,
+                    error="Push failed (changes committed locally)",
+                    branch=task_branch,
+                )
+
         print(f"✓ Done: [{task.id}] {task.title}")
         return TaskResult(
             task_id=task.id,
             success=True,
             branch=task_branch,
         )
-    else:
-        error_msg = stderr.decode().strip()[-500:]  # 最後の500文字
-        print(f"✗ Failed: [{task.id}] {task.title}")
-        return TaskResult(
-            task_id=task.id,
-            success=False,
-            error=error_msg,
-            branch=task_branch,
-        )
+
+    finally:
+        # 5. Cleanup worktree (optional)
+        if cleanup:
+            await _cleanup_worktree(repo_path, worktree_path)
 
 
 async def check_conflicts(
-    repo_url: str,
+    repo_path: str,
     task_branches: list[str],
     base_branch: str,
-    env_vars: dict[str, str],
 ) -> list[dict]:
     """各タスクブランチの変更ファイルを比較し、重複を検出"""
 
     if len(task_branches) < 2:
         return []
 
-    # Git認証用のURL構築
-    github_token = env_vars.get("GITHUB_TOKEN", "")
-    if github_token and repo_url.startswith("https://"):
-        # HTTPSの場合、トークンを埋め込む
-        auth_url = repo_url.replace("https://", f"https://{github_token}@")
-    else:
-        auth_url = repo_url
+    branch_files: dict[str, set[str]] = {}
 
-    # 一時ディレクトリにclone
-    with tempfile.TemporaryDirectory() as tmpdir:
-        # リポジトリをclone
+    for branch in task_branches:
         proc = await asyncio.create_subprocess_exec(
-            "git", "clone", "--bare", auth_url, tmpdir,
+            "git", "diff", "--name-only", f"{base_branch}...{branch}",
+            cwd=repo_path,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
         )
-        await proc.wait()
+        stdout, _ = await proc.communicate()
 
-        if proc.returncode != 0:
-            print("Warning: Could not clone repository for conflict check")
-            return []
-
-        branch_files: dict[str, set[str]] = {}
-
-        for branch in task_branches:
-            proc = await asyncio.create_subprocess_exec(
-                "git", "diff", "--name-only", f"{base_branch}...{branch}",
-                cwd=tmpdir,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
+        if proc.returncode == 0:
+            files = set(
+                f for f in stdout.decode().strip().split("\n") if f
             )
-            stdout, _ = await proc.communicate()
+            branch_files[branch] = files
 
-            if proc.returncode == 0:
-                files = set(
-                    f for f in stdout.decode().strip().split("\n") if f
-                )
-                branch_files[branch] = files
+    # 重複検出
+    conflicts = []
+    branches = list(branch_files.keys())
 
-        # 重複検出
-        conflicts = []
-        branches = list(branch_files.keys())
+    for i, b1 in enumerate(branches):
+        for b2 in branches[i + 1:]:
+            overlap = branch_files.get(b1, set()) & branch_files.get(b2, set())
+            if overlap:
+                conflicts.append({
+                    "branches": (b1, b2),
+                    "files": sorted(list(overlap)),
+                })
 
-        for i, b1 in enumerate(branches):
-            for b2 in branches[i + 1:]:
-                overlap = branch_files.get(b1, set()) & branch_files.get(b2, set())
-                if overlap:
-                    conflicts.append({
-                        "branches": (b1, b2),
-                        "files": sorted(list(overlap)),
-                    })
-
-        return conflicts
+    return conflicts
 
 
 def generate_review_prompt(
@@ -320,25 +420,37 @@ def generate_review_prompt(
 
 
 async def run_sprint(
-    repo_url: str,
+    repo_path: str,
     base_branch: str,
     tasks_yaml: str,
     env_file: str,
-    image: str,
+    worktree_dir: str,
+    push: bool = True,
+    cleanup: bool = True,
     output_file: str = "sprint-review.md",
 ) -> list[TaskResult]:
     """スプリントを実行: 並列実行可能なタスクを全て実行し、完了したら終了"""
 
+    # リポジトリパスの検証
+    repo_git_dir = Path(repo_path) / ".git"
+    if not repo_git_dir.exists():
+        print(f"Error: {repo_path} is not a git repository")
+        return []
+
     # 環境変数の読み込み
     env_vars = load_env_file(env_file)
-    
+
     # 必須の環境変数チェック
     if "ANTHROPIC_API_KEY" not in env_vars:
         print("Error: ANTHROPIC_API_KEY is required in env file")
         return []
-    if "GITHUB_TOKEN" not in env_vars:
-        print("Error: GITHUB_TOKEN is required in env file")
+    if push and "GITHUB_TOKEN" not in env_vars:
+        print("Error: GITHUB_TOKEN is required in env file when pushing")
         return []
+
+    # worktreeディレクトリの初期化
+    worktree_path = Path(worktree_dir)
+    worktree_path.mkdir(parents=True, exist_ok=True)
 
     # タスク読み込み
     tasks = load_tasks(tasks_yaml)
@@ -357,21 +469,21 @@ async def run_sprint(
     skip_info = f" ({len(skipped_swift)} skipped: swift)" if skipped_swift else ""
     print(f"Sprint Start: {len(runnable)} tasks{skip_info}")
     print("=" * 60)
-    
+
     for t in runnable:
         deps_str = f" (depends: {t.depends_on})" if t.depends_on else ""
         print(f"  - [{t.id}] {t.title} ({t.platform.value}){deps_str}")
-    
+
     for t in skipped_swift:
         print(f"  - [SKIP] [{t.id}] {t.title} (swift) → ローカルで実行してください")
-    
+
     print()
 
     # 並列実行
     results = []
     if runnable:
         results = await asyncio.gather(*[
-            run_task(t, repo_url, base_branch, env_vars, image)
+            run_task(t, repo_path, base_branch, worktree_dir, env_vars, push, cleanup)
             for t in runnable
         ])
         results = list(results)
@@ -382,7 +494,7 @@ async def run_sprint(
     if len(successful_branches) >= 2:
         print("\nChecking for conflicts...")
         conflicts = await check_conflicts(
-            repo_url, successful_branches, base_branch, env_vars
+            repo_path, successful_branches, base_branch
         )
 
     # プロンプト生成
@@ -409,7 +521,7 @@ def main():
     parser.add_argument(
         "--repo",
         required=True,
-        help="Repository URL (e.g., https://github.com/your/project.git)",
+        help="Path to local repository",
     )
     parser.add_argument(
         "--branch",
@@ -427,9 +539,19 @@ def main():
         help="Path to environment file (default: .env.secrets)",
     )
     parser.add_argument(
-        "--image",
-        default="agent-claude-code",
-        help="Docker image name (default: agent-claude-code)",
+        "--worktree-dir",
+        default=None,
+        help="Directory for worktrees (default: <repo>/.worktrees)",
+    )
+    parser.add_argument(
+        "--no-push",
+        action="store_true",
+        help="Skip pushing branches to remote",
+    )
+    parser.add_argument(
+        "--no-cleanup",
+        action="store_true",
+        help="Keep worktrees after completion (for debugging)",
     )
     parser.add_argument(
         "--output",
@@ -439,13 +561,20 @@ def main():
 
     args = parser.parse_args()
 
+    # Determine worktree directory
+    worktree_dir = args.worktree_dir
+    if worktree_dir is None:
+        worktree_dir = str(Path(args.repo) / ".worktrees")
+
     asyncio.run(
         run_sprint(
-            repo_url=args.repo,
+            repo_path=args.repo,
             base_branch=args.branch,
             tasks_yaml=args.tasks,
             env_file=args.env_file,
-            image=args.image,
+            worktree_dir=worktree_dir,
+            push=not args.no_push,
+            cleanup=not args.no_cleanup,
             output_file=args.output,
         )
     )
